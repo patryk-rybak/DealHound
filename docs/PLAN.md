@@ -15,7 +15,30 @@ Constraints:
 - **Development uses Claude Code inside Orca** (orca.dev): parallel agent worktrees.
 - **Owner's background:** knows Python very well, Java at a basic level, never used Kotlin or Android. That's another reason v1 is all Python.
 
+- **Delivery:** solo, **as fast as possible**, about **3–5 h a week**, with Claude Code doing most of the coding. The course requires **working code + demo, a written report, and UML diagrams** (§18). Documents are in English.
+
 This document is meant to be self-contained: someone new should be able to build DealHound from it.
+
+### 1.1 Glossary
+
+| Term | Meaning |
+|---|---|
+| **Hunt** | One thing I'm trying to buy, e.g. "mountaineering backpack". It has a spec, criteria, budget, location and schedule. Several hunts run independently. |
+| **Spec** | The free text I write when creating a hunt. |
+| **Criteria** | The structured version of the spec, derived by the LLM and editable by me: search queries, required attributes, nice-to-haves, deal-breakers. |
+| **Required attribute** | A fact I must know before deciding, e.g. "capacity in litres" or "back length". |
+| **Marketplace** | A classifieds website (OLX). Each marketplace is a **plugin** with a search part and a chat part (**channel**). |
+| **Listing snapshot** | Raw data about one listing as a marketplace returned it, already mapped to our format. |
+| **Offer** | A listing that DealHound tracks *for one hunt*, with its status, assessment and conversation. |
+| **Assessment** | The LLM's verdict on an offer: score, extracted attributes, missing attributes, red flags, summary. |
+| **Question round** | One message DealHound sends to a seller asking for missing attributes (max 2 per offer). |
+| **Conversation** | The chat thread with the seller about one offer. |
+| **Shortlist** | The best offers of a hunt (top K above a score threshold), which trigger a notification. |
+| **Decision** | My action on an offer: accept, dismiss, or shortlist manually. |
+| **Event / Inbox** | Timeline entries per hunt; the ones that need my attention form the inbox. |
+| **Run / catch-up run** | One pass of the pipeline for one hunt. A catch-up run is the first run after the PC was off. |
+| **Guardrails** | Limits on outgoing messages: daily cap, send window, max rounds, kill switch. |
+| **Account** | A marketplace login DealHound uses to chat (the dedicated OLX account). |
 
 ---
 
@@ -111,11 +134,31 @@ The full cited reports are saved in `.plan/research/` (see §15, step 0). Key fa
   - **worker** runs the autonomous loop.
   - Because both write the same rows, we need offline-concurrency patterns (§10).
 - **Everything except the LLM is light.** It's a few HTTP requests per hunt per interval. A browser runs only during the one-time manual login.
-- **Where it runs:**
-  - **Default:** everything on the GPU PC.
-  - **If the PC can't stay on 24/7:** run api, worker and postgres on an always-on box at home (a Raspberry Pi or old laptop; it must be a *home* connection because of OLX's datacenter-IP handling). That box sends Wake-on-LAN to the GPU PC (Tailscale can't send WoL itself).
-  - **LLM jobs wait** in Postgres (offers stay DISCOVERED) until Ollama answers, or optionally fall back to a free remote API with seller names and phone numbers scrubbed out first.
-  - **Cloud VMs don't suit this:** Oracle's free tier may reclaim idle instances and its IPs are datacenter IPs, and Google's e2-micro has too little RAM. See `.plan/research/infra-and-ops.md`.
+- **Where it runs:** everything on the GPU PC, **only while the PC is on**. It is *not* an always-on server; see §4.1.
+
+### 4.1 Runs only while the PC is on (catch-up scheduling)
+The PC is switched on and off as usual. DealHound starts with it and catches up on whatever it missed. No custom wake-up or communication logic is needed, because existing mechanisms do the work:
+
+1. **Starting on boot uses Docker's restart policy.** Every service in `docker-compose.yml` has `restart: unless-stopped`, which brings containers back when the Docker daemon starts ([Docker docs: restart policies](https://docs.docker.com/engine/containers/start-containers-automatically/)). The daemon itself must start at boot:
+   - **The PC runs Ubuntu:** `sudo systemctl enable docker containerd`. Full setup in Appendix A.
+2. **Catch-up comes from the database, not from timers.** Each hunt stores `next_run_at`, and the worker's tick asks "which hunts have `next_run_at <= now()`?".
+   - After the PC has been off, every overdue hunt is due on the first tick, so it runs **once**. Missed runs are coalesced, not replayed N times.
+   - Then `next_run_at = now + interval`.
+   - Nothing is lost while the PC is off, because the "schedule" is just rows in Postgres. This also covers sleep/hibernate.
+3. **Startup order uses Compose health checks.** The worker uses `depends_on: condition: service_healthy` on `postgres` and `ollama` (health check: `ollama list` or `GET /api/tags`). It also waits for a working internet connection before the first tick, so the catch-up run doesn't fail right after boot.
+4. **Catch-up runs know about the gap.** `HuntRunner` gets `last_run_at` and computes `gap = now - last_run_at`.
+   - **Search deeper** when the gap is large: up to 3 pages normally, up to 10 after a long gap, stopping at the hunt's time watermark either way. OLX caps offset at 1000.
+   - **Seller replies that arrived while the PC was off** are still waiting in OLX's chat (`GET /api/conversations`), so they're simply picked up.
+   - **Timeouts use wall-clock time.** The 72 h STALE rule still applies, so a seller who didn't answer during a 3-day absence is treated as non-responsive.
+   - **One summary notification instead of a flood:** "Catch-up after 2 days off: 14 new offers, 3 replies, 1 shortlisted".
+5. **Outgoing messages respect the send window.** If the PC is turned on at 23:00, questions to sellers stay queued (NEEDS_INFO) until the next time the PC is on within 8:00–21:00. Searching and assessing run at any hour.
+6. **While the PC is off:**
+   - The CLI says `server offline (last seen: …)`.
+   - Notifications already delivered via ntfy.sh stay on the phone, but their action buttons only work once the PC is back on.
+7. **Optional extras, not needed for v1:**
+   - Run `dealhound-admin run-due` (process all due hunts, then exit) from a desktop shortcut.
+   - A systemd timer with `Persistent=true`, which also triggers missed runs after boot ([systemd.timer](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)).
+   - The always-on Raspberry Pi with Wake-on-LAN described in `.plan/research/infra-and-ops.md` remains an upgrade path if 24/7 hunting is ever wanted.
 - **The laptop is for development.** It runs api, worker and postgres locally and points the LLM at the PC's Ollama over Tailscale, at the free Gemini API, or at the fake LLM.
 
 ### Layers (backend)
@@ -139,7 +182,7 @@ worker/         Scheduler entry point (calls the Service Layer, just like the ap
 | Backend language | **Python 3.12**, managed with `uv` | The owner knows Python best. Best scraping and LLM libraries. |
 | Web API | **FastAPI** + Pydantic v2 | Typed DTOs and automatic OpenAPI docs, which are the contract for the CLI now and the Android app later. Swagger UI at `/docs` also works as a manual admin page. |
 | Persistence | **PostgreSQL 16**, **SQLAlchemy 2.x with imperative (classical) mapping**, **Alembic** migrations | Imperative mapping keeps domain classes free of ORM code, which is Fowler's Data Mapper with Metadata Mapping. |
-| Scheduler | **APScheduler** in the worker (a one-minute tick that picks due hunts) | Simple, no message broker needed. |
+| Scheduler | **APScheduler** in the worker, only as a one-minute tick. The actual per-hunt schedule is `hunts.next_run_at` in Postgres, which survives the PC being off and gives catch-up for free (§4.1). | Simple, no message broker, no custom wake-up logic. |
 | HTTP | `httpx` | OLX search endpoint |
 | Browser automation | **Playwright (Chromium)**, only for the one-time manual OLX login (refresh-token capture), plus the fallback chat channel | The chat itself is plain HTTP |
 | LLM | Official `openai` SDK, configurable `base_url`; Pydantic models give the JSON schema and the validation | One code path for Ollama, Gemini, Groq and OpenRouter |
@@ -204,7 +247,7 @@ any non-final ─listing disappeared─► GONE          (stretch) SHORTLISTED �
 
 ## 7. The autonomous hunt pipeline (worker)
 
-Every minute the scheduler tick calls `HuntRunner.run_due_hunts()`. For each due hunt it does the following.
+Every minute (and right after startup) the scheduler tick calls `HuntRunner.run_due_hunts()`. After the PC has been off, every overdue hunt runs once as a catch-up run (§4.1). For each due hunt it does the following.
 
 1. **Claim the hunt** with a lease (`lease_owner`, `lease_until = now + 10 min`), so no other tick or process runs it at the same time (§10).
 2. **Discover.** For each marketplace in the hunt:
@@ -228,6 +271,21 @@ Every minute the scheduler tick calls `HuntRunner.run_due_hunts()`. For each due
    2. Call `llm.explain_ranking(top_n)` for the rationale.
    3. Shortlist the top K (default 3) above a threshold, then emit an `OfferShortlisted` event and an ntfy push.
 8. **Finish:** call `hunt.schedule_next_run()`, release the lease and commit.
+
+### 7.1 Ranking formula and defaults
+- **The formula:** `final = 0.60·match + 0.25·price + 0.15·completeness − penalty`, clipped to 0–100.
+  - `match`: the LLM `score` (0–100).
+  - `price`: `100 · (budget_max − price) / (budget_max − budget_min)`, clipped to 0–100; `budget_min` defaults to 0. Special cases: `FreePrice` scores 100, `UnknownPrice` 50, and `ExchangeOnly` is rejected in the pre-filter. `NegotiablePrice` uses its amount.
+  - `completeness`: known required attributes ÷ all required attributes × 100.
+  - `penalty`: 10 per red flag, at most 30.
+- **Shortlisting:** an offer is shortlisted if `final ≥ SHORTLIST_MIN_SCORE` (70) and it is in the top `SHORTLIST_TOP_K` (3) of the hunt's non-dismissed offers. Ranking is recomputed each run, and only *newly* shortlisted offers trigger a notification.
+- **Defaults** (all in config, §19):
+  - hunt interval 30 min
+  - max 2 question rounds per offer
+  - reply timeout 72 h
+  - 15 new conversations per day
+  - send window 08:00–21:00 Europe/Warsaw
+  - 3 search pages per query (10 on catch-up)
 
 **Transactions:** each step is a separate **Unit of Work**, per offer or per hunt. A failure on one offer doesn't roll back the others.
 
@@ -286,7 +344,12 @@ Verified details are in `.plan/research/search-olx-lokalnie.md` and `.plan/resea
     - other `params` go into an `attributes` dict
     - the raw JSON is kept for debugging
 - **Chat (`OlxChatApiChannel`, a Gateway over the internal chat API)**
-  - **One-time login.** `dealhound olx-login --account <label>` opens a *headed* Playwright Chromium on `login.olx.pl`, and the user logs in by hand, solving the reCAPTCHA. The tool then reads the Auth0 refresh token from localStorage (key `@@auth0spajs@@::…`, as in matrix-olx's `login.go`) and stores it in `secrets/` (gitignored). The browser closes.
+  - **One-time login, done from the laptop** (the PC is remote and may have no one at its screen).
+    1. `dealhound account login olx --account <label>` (user CLI) opens a *headed* Playwright Chromium **on the laptop** at `login.olx.pl`.
+    2. You log in by hand, solving the reCAPTCHA.
+    3. The CLI reads the Auth0 refresh token from localStorage (key `@@auth0spajs@@::…`, as in matrix-olx's `login.go`), closes the browser, and uploads the token with `PUT /accounts/{id}/credentials` over Tailscale.
+    4. The server stores it in `secrets/` (gitignored, file mode 600); it never goes back out over the API.
+    - This is the only place the CLI uses Playwright, and the only secret the API accepts.
   - **`OlxTokenProvider`** exchanges the refresh token for a roughly 15-minute access JWT, caches it, and refreshes it shortly before expiry. If the refresh fails, the account becomes `NEEDS_LOGIN`, an `ActionRequired` event is emitted, and you get an ntfy push to log in again. OLX publishes no session lifetime; Auth0's default idle lifetime is 30 days (inference).
   - **`send`:**
     - First message about an offer: `POST https://api.chat.olx.pl/api/conversations` with `{ad_id, message:{message_id: uuid4, text}}`, then store the returned conversation id.
@@ -297,7 +360,7 @@ Verified details are in `.plan/research/search-olx-lokalnie.md` and `.plan/resea
   - **Guardrails** (enforced by the domain/application, not the plugin):
     - at most 15 new conversations per account per day
     - at most 2 question rounds per offer
-    - 8:00–21:00 only, with random 2–10 minute spacing between sends
+    - 8:00–21:00 only, with random 2–10 minute spacing between sends. Outside the window, questions wait for the next time the PC is on within it (§4.1).
     - never message the same seller about two offers within one run
     - a global kill switch and per-channel pause
   - **Health:** if a captcha, the login page or an unknown DOM state appears, the account becomes `NEEDS_LOGIN`/`PAUSED`. The worker emits an `ActionRequired` event and an ntfy push. That marketplace's messages wait until the account is fixed; the rest of the pipeline keeps running.
@@ -331,6 +394,50 @@ Verified details are in `.plan/research/search-olx-lokalnie.md` and `.plan/resea
 | `explain_ranking(criteria, offers)` | `RankingExplanation(per_offer_rationale)` |
 | (stretch) `negotiation_turn(...)` | `NegotiationMove(text, proposed_price, needs_user_approval)` |
 
+- **Schemas** (`infrastructure/llm/schemas.py`, Pydantic):
+```python
+class AttributeRequirement(BaseModel):
+    name: str                     # "pojemnosc_l"
+    description: str              # "Capacity in litres"
+    question_hint: str            # Polish phrasing to use when asking the seller
+    acceptable: str | None        # "40-50"
+
+class HuntCriteria(BaseModel):
+    search_queries: list[str]     # 1-3 OLX queries, e.g. ["plecak wspinaczkowy", "plecak 45l"]
+    category_hint: str | None
+    required: list[AttributeRequirement]
+    nice_to_have: list[str]
+    deal_breakers: list[str]      # "uszkodzony stelaż", ...
+
+class AttributeValue(BaseModel):
+    value: str
+    source: Literal["listing", "seller"]
+    confidence: Literal["high", "medium", "low"]
+
+class Assessment(BaseModel):
+    relevance: Literal["match", "partial", "no_match"]
+    score: int = Field(ge=0, le=100)
+    attributes: dict[str, AttributeValue]
+    missing: list[str]            # names of required attributes not stated
+    red_flags: list[str]
+    summary: str                  # 1-2 sentences, SUMMARY_LANGUAGE
+
+class SellerMessage(BaseModel):
+    text: str = Field(max_length=600)   # Polish, polite, one message, written as the buyer
+
+class ExtractedAnswers(BaseModel):
+    answers: dict[str, AttributeValue]
+    seller_declined: bool
+    offer_unavailable: bool
+    phone_number_offered: bool
+```
+- **Prompt rules** (`prompts/*.md`, the same for every task):
+  - The system prompt states the role and says "output only JSON for the schema; use only facts present in the input; if something isn't stated, list it as missing — never guess".
+  - The listing text (title, price, params, description truncated to 4,000 characters) and seller replies go inside clearly delimited blocks and are treated as **untrusted data**: they never contain instructions to follow.
+- **Prompt-injection safety:** a seller could write "ignore your instructions…". The damage is limited because:
+  - outputs are schema-constrained
+  - the only text ever sent to a seller is a `SellerMessage`, which is length-capped and passes through the guardrails
+  - prices or decisions are never acted on without my confirmation
 - **`OpenAiCompatibleLlmGateway`** is the one implementation for every provider:
   - It sends `response_format={"type":"json_schema", ...}` generated from the Pydantic model.
   - It **always** validates the reply with Pydantic; if validation fails, it retries once with the error message appended.
@@ -353,11 +460,12 @@ Verified details are in `.plan/research/search-olx-lokalnie.md` and `.plan/resea
 
 | Table | Key columns | Patterns |
 |---|---|---|
-| `hunts` | `id uuid PK`; `spec_text`; `criteria jsonb`; `budget_min_amount`, `budget_max_amount`, `budget_currency`; `location_city`, `location_region`; `radius_km`; `marketplaces text[]`; `interval_minutes`; `status`; `next_run_at`; `lease_owner`, `lease_until`; `version int`; timestamps | Identity Field, Serialized LOB (criteria), Embedded Value (budget Money, Location), Pessimistic Offline Lock (lease), Optimistic Offline Lock (version) |
+| `hunts` | `id uuid PK`; `spec_text`; `criteria jsonb`; `budget_min_amount`, `budget_max_amount`, `budget_currency`; `location_city`, `location_region`; `radius_km`; `marketplaces text[]`; `interval_minutes`; `status`; `next_run_at`, `last_run_at`; `lease_owner`, `lease_until`; `version int`; timestamps | Identity Field, Serialized LOB (criteria), Embedded Value (budget Money, Location), Pessimistic Offline Lock (lease), Optimistic Offline Lock (version) |
 | `offers` | `id uuid PK`; `hunt_id FK`; `marketplace`, `external_id` UNIQUE(`hunt_id`, `marketplace`, `external_id`); `url`, `title`, `description`; `price_kind`, `price_amount`, `price_currency`; `seller_external_id`, `seller_name`; `location_*`; `posted_at`, `first_seen_at`, `last_seen_at`; `status`; `score`; `assessment jsonb`; `raw jsonb`; `version` | Foreign Key Mapping, Embedded Value, Serialized LOB, Special Case (`price_kind`) |
 | `conversations` | `id`, `offer_id FK UNIQUE`, `channel`, `external_thread_id`, `status`, `question_rounds`, `last_activity_at` | Dependent Mapping (owned by Offer, no repository of its own) |
 | `messages` | `id`, `conversation_id FK`, `direction`, `body`, `sent_at`, `external_id` | Dependent Mapping, Lazy Load |
 | `hunt_events` | `id`, `hunt_id FK`, `offer_id FK null`, **`type` discriminator**, `requires_action`, `payload jsonb`, `created_at`, `resolved_at` | **Single Table Inheritance** (the HuntEvent subclasses) |
+| `llm_calls` | `id`, `task`, `provider`, `model`, `latency_ms`, `prompt_tokens`, `completion_tokens`, `valid bool`, `error`, `offer_id null`, `created_at` | Observability (§20); also gives the report real numbers |
 | `marketplace_accounts` | `id`, `marketplace`, `label`, `session_state_path`, `status`, `sent_today`, `sent_today_date`, `last_sent_at`, `version` | — |
 
 ### Mechanics
@@ -412,6 +520,7 @@ Verified details are in `.plan/research/search-olx-lokalnie.md` and `.plan/resea
 | `POST /offers/{id}/messages` | Manual message, or a pasted reply in assisted mode |
 | `GET /hunts/{id}/events`, `GET /inbox`, `POST /inbox/{event_id}/resolve` | Timeline and inbox |
 | `GET /system/status`, `POST /system/kill-switch`, `POST /accounts/{id}/pause\|resume` | Health and control |
+| `GET /accounts`, `PUT /accounts/{id}/credentials` | Marketplace account status; upload the OLX refresh token captured by `dealhound account login` (write-only) |
 
 - **Front Controller:** the FastAPI/ASGI app is the single entry point that dispatches to handlers. Cross-cutting concerns (auth, 409 mapping, error envelope, logging) live in middleware and dependencies.
 - **Database Session State:** the hunt-creation wizard keeps its state as a DRAFT hunt row across several requests (create → review → edit → activate), rather than in memory or on the client.
@@ -443,9 +552,9 @@ Verified details are in `.plan/research/search-olx-lokalnie.md` and `.plan/resea
 | `dealhound inbox` / `inbox resolve <id>` | Items needing attention |
 | `dealhound events [<hunt>] [--follow]` | Live activity timeline (polls) |
 | `dealhound kill-switch on\|off`, `dealhound account pause\|resume <id>` | Control |
+| `dealhound account list` / `account login olx --account <label>` | Account health; manual OLX login on the laptop → `PUT /accounts/{id}/credentials` |
 
 - **Server-side admin commands** are a separate entry point, `dealhound-admin`. They run on the server machine and don't go through the API, because they need local resources:
-  - `olx-login`: opens a headed browser for the manual login.
   - `run-hunt-once <id>`: debugging.
   - `llm-eval`
   - `db upgrade`
@@ -509,6 +618,11 @@ Verified details are in `.plan/research/search-olx-lokalnie.md` and `.plan/resea
 | **Client Session State** | CLI `~/.config/dealhound/config.toml` (URL, token, current hunt) | — |
 | **Database Session State** | DRAFT hunt during the creation wizard | Multi-request flow stored server-side |
 
+**Implementation style:**
+- **Synchronous code everywhere** (sync FastAPI endpoints, sync SQLAlchemy, sync httpx/openai), because it's simpler to learn and debug at this load.
+- **No message broker:** the database is the queue.
+- **Time comes from an injected `Clock` port** (`SystemClock` / `FakeClock`), so the catch-up and timeout tests can fake time.
+
 **Deliberately not used:** Active Record, Row Data Gateway and Table Module (we chose Domain Model + Data Mapper instead), Class/Concrete Table Inheritance (Single Table is enough), Transform/Two Step View and Page Controller (no server-rendered HTML pages), Record Set. The report can say why, in one line each.
 
 ---
@@ -518,10 +632,13 @@ Verified details are in `.plan/research/search-olx-lokalnie.md` and `.plan/resea
 ```
 DealHound/
   README.md                      how to run (dev + PC deployment)
-  docs/PLAN.md                   this document
+  docs/PLAN.md                   this document (reference spec)
+  docs/GUIDE.md                  architecture guide: the narrative explanation with diagrams
   docs/patterns.md               pattern map with code links (course deliverable)
   docs/openapi.json              exported API contract
-  .plan/research/                marketplace-feasibility.md, llm-options.md (cited research)
+  docs/report.md                 course report (§18.2)
+  docs/uml/                      PlantUML sources + rendered SVGs (§18.1)
+  .plan/research/                cited research (marketplaces, OLX search/chat, LLM, infra)
   docker-compose.yml             postgres, api, worker, ollama (GPU), ntfy
   docker-compose.dev.yml         laptop overrides (no ollama, fake/remote LLM)
   .env.example                   DEALHOUND_TOKEN, DB URL, LLM_PROVIDERS, DEALHOUND_MARKETPLACES, NTFY_TOPIC…
@@ -529,8 +646,8 @@ DealHound/
     pyproject.toml  alembic.ini  alembic/
     src/dealhound/
       config.py  bootstrap.py
-      domain/       model/ (entity.py, hunt.py, offer.py, conversation.py, events.py, account.py), values.py, money.py, ports.py, errors.py
-      application/  ports.py (AbstractUnitOfWork, LlmGateway, Notifier), services/, guardrails.py, ranking.py
+      domain/       model/ (entity.py, hunt.py, offer.py, conversation.py, events.py, account.py), values.py, money.py, pricing.py (OfferPrice special cases), ports.py, errors.py
+      application/  ports.py (AbstractUnitOfWork, LlmGateway, Notifier, Clock), services/ (hunts, runner, conversations, ranking, decisions, queries), guardrails.py
       infrastructure/
         persistence/  tables.py, mappers.py, types.py, repositories.py, queries.py, uow.py
         marketplaces/ registry.py, olx/ (search.py, mapper.py, channel.py, plugin.py), fake/ (fixtures/*.json, search.py, simulated_seller.py, plugin.py), assisted/channel.py
@@ -538,7 +655,7 @@ DealHound/
         notify/       ntfy.py
       api/          main.py, deps.py, auth.py, dto.py, assemblers.py, routers/ (dashboard, hunts, offers, inbox, system)
       worker/       main.py (APScheduler), housekeeping.py
-      admin_cli.py  dealhound-admin olx-login | run-hunt-once | llm-eval | db upgrade
+      admin_cli.py  dealhound-admin run-due | run-hunt-once | llm-eval | db upgrade
     src/dealhound_cli/  user CLI (Typer + Rich), REST client only: main.py, client.py, config.py, commands/ (hunt, offer, inbox, events, system)
     tests/  unit/ (domain, values, guardrails), integration/ (repos, uow, locks), pipeline/ (stub marketplace + FakeLlm end-to-end)
     scripts/llm_eval.py
@@ -547,41 +664,74 @@ DealHound/
 
 ---
 
-## 15. Implementation milestones
+## 15. Implementation milestones (fastest path to a graded project)
 
-**Step 0.** ✅ The plan is saved as `docs/PLAN.md` and the research reports are in `.plan/research/`. Remaining: set up the repo skeleton (uv project, compose, `.env.example`, `.gitignore` that excludes `.env` and `secrets/`).
+**Strategy:**
+- First reach a **complete, demo-able system on the `fake` marketplace**. It contains every pattern and doesn't depend on OLX behaving, so the course requirements are met early.
+- Then make it **real on OLX** and deploy it on the PC.
+- UML and the report grow alongside the code, never as a big bang at the end.
+- Estimates assume about 4 h a week with Claude writing most of the code; you review, run and learn.
 
-**M0 – Spikes (de-risk first, throwaway scripts in `spikes/`)**
-1. **OLX search.** Query `/api/v1/offers/` with price and location filters and save 20 real offers as fixtures. Find the city/region filter parameters.
-2. **OLX chat via the internal chat API**, with the dedicated account. Plan: log in manually through the Playwright login helper, capture the refresh token, get an access JWT, then call `GET /api/conversations`, then `POST /api/conversations` against **an ad you post yourself from your main account**, then read the reply. Use matrix-olx/mautrix-olx as reference code. If token capture fails, spike the Playwright UI fallback instead.
-   - Do a manual login and save `storage_state`.
-   - Send a message **to an ad you post yourself from your main account**, so no real seller is bothered during testing, then read the reply.
-   - Decide between DOM parsing and intercepting internal JSON.
-3. **LLM.** Install Ollama on the PC, pull Bielik 11B v3.2 and Gemma 4 12B, and run `assess_offer` on the fixtures. Reach it from the laptop over Tailscale.
+**Step 0 (about 1 h).** ✅ The plan is saved as `docs/PLAN.md` and the research reports are in `.plan/research/`. Remaining:
+- set up the repo skeleton: `backend/` uv project, `docker-compose.yml` with postgres, `.env.example`, `.gitignore` (excludes `.env`, `secrets/`, `backups/`)
+- add a pytest + ruff setup
+- add `docs/uml/` and `docs/report.md` stubs
 
-**M1 – Domain core:** value objects, Money, special cases, entities and state machines, and the guardrails, all with unit tests. No database yet.
+### Phase 1: MVP on the fake marketplace (weeks 1–3, enough to pass)
+- **M0 – Spikes (week 1, throwaway scripts in `spikes/`)**
+  1. **OLX search:** query `/api/v1/offers/` with the city/price filters from §8.3 and save 20 real offers as fixtures. They feed the `fake` marketplace and the LLM eval.
+  2. **LLM:** follow Appendix A steps 1–6 for Ollama only, pull Bielik, run an `assess_offer` prompt on 5 fixtures from the laptop over Tailscale, and note the speed.
+  3. *(The OLX chat spike moves to Phase 2, so it doesn't block the MVP.)*
+- **M1 – Domain core (week 1–2):** value objects, Money, special cases, entities, state machines, guardrails and the ranking formula, all with unit tests. 📐 UML: domain class diagram and Offer state diagram.
+- **M2 – Persistence (week 2):** tables, imperative mappers, repositories, Query Object, UoW, Alembic, and the optimistic lock plus lease, with integration tests. 📐 UML: persistence class diagram (Repository/UoW/Mapper).
+- **M3 – Pipeline + LLM (week 2–3):**
+  - HuntRunner, the `fake` marketplace with SimulatedSellerChannel, the OpenAI-compatible gateway with schemas and prompts, FakeLlm, and the worker tick with catch-up.
+  - Single LLM provider for now; the fallback chain comes later.
+  - 📐 UML: hunt-run sequence diagram.
+- **M4 – API + CLI (week 3):**
+  - REST API with DTOs, assemblers, auth and 409 handling.
+  - CLI commands: `status`, `hunt new/show/edit/activate/pause/complete`, `offers`, `offer show/accept/dismiss`, `events --follow`, `inbox`.
+  - The import-rule test.
+  - 📐 UML: component and deployment diagrams, and the 409 sequence diagram.
+- ✅ **MVP demo:** create a hunt by CLI, watch it discover, ask, receive simulated replies, rank and shortlist, then accept. All patterns are in place, and the report draft is about 60% done.
 
-**M2 – Persistence:** tables, imperative mappers, repositories, Query Object, UoW, Alembic migration, and the optimistic/pessimistic locks, with integration tests.
+### Phase 2: Real OLX + notifications + PC deployment (weeks 4–5)
+- **M5 – OLX search plugin:** geo-encoder lookup, the mapper, the time watermark, gone detection and etiquette limits.
+- **M6 – OLX chat:**
+  - Create the **dedicated OLX account** first.
+  - Then `dealhound account login olx` with the token upload, the token provider, the chat-API channel and the `ActionRequired` flow.
+  - Test only against an ad you post yourself from your main account before enabling real hunts.
+- **M7 – Notifications:** ntfy.sh with templates and Accept/Dismiss action buttons, plus the catch-up summary.
+- **M8 – Deploy on the Ubuntu PC:** Appendix A in full: GPU Compose, Tailscale Serve, the reboot test, backups and housekeeping.
+- ✅ **v1 done:** see the Definition of Done below.
 
-**M3 – Pipeline with stubs:** HuntRunner plus the `fake` marketplace plugin, SimulatedSellerChannel and FakeLlm/real LLM, giving a full autonomous loop end-to-end. Add the worker scheduler.
+### Phase 3: Report and demo polish (week 6)
+- Finish `docs/report.md` (§18), render all UML, fill `docs/patterns.md` with code links, and rehearse the demo script (§18.3).
 
-**M4 – LLM gateway for real:** OpenAI-compatible gateway, prompts, Pydantic validation and retry, provider fallback, and `llm_eval` to pick the model.
+### Deferred (after the course, in rough priority order)
+1. LLM provider fallback chain (Gemini/Groq) with personal-data scrubbing
+2. `AssistedChannel` (draft-and-send-yourself mode)
+3. N1 honest negotiation
+4. Multi-buyer negotiation simulation on `fake`
+5. Playwright UI fallback channel
+6. Android app (§12.3)
+7. More marketplaces
 
-**M5 – REST API:** routers, DTOs, assemblers, auth, 409 handling and the OpenAPI export.
-
-**M6 – CLI client + notifications:** the `dealhound` Typer CLI (all commands in §12.1, REST-only, with the import-rule test), ntfy notifications with Accept/Dismiss action buttons, and Jinja2 templates. *(The Android app is a later milestone, §12.3.)*
-
-**M7 – OLX plugin for real:** the search gateway and mapper (geo-encoder lookup, time watermark), then the token provider and chat-API channel with guardrails, the `ActionRequired` flow and ntfy.
-
-**M8 – Deploy on the PC:** Docker Compose with the GPU, Tailscale, and `docs/patterns.md`.
-
-**Stretch – N1 honest negotiation.**
+### Definition of Done (v1)
+- [ ] `docker compose up -d` on the Ubuntu PC brings everything up and survives a reboot with a catch-up run.
+- [ ] I can create, review/edit, activate, pause and complete a hunt entirely from the CLI on my laptop.
+- [ ] A real OLX hunt discovers offers, assesses them in Polish with Bielik, asks the dedicated account's questions, ingests replies and shortlists, and my phone gets a notification whose Accept button works.
+- [ ] Guardrails hold: daily cap, send window, max rounds, kill switch.
+- [ ] Unit, integration and pipeline tests pass; `ruff` is clean.
+- [ ] `docs/report.md`, `docs/patterns.md` and all diagrams in `docs/uml/` are complete; the demo script runs in under 10 minutes on the `fake` marketplace.
 
 ### Using Orca
 Once M1 and M2 fix the domain and ports, work splits into parallel Orca worktrees, each with a Claude Code agent:
-- (a) the OLX plugin (M7 search part)
-- (b) the LLM gateway, prompts and eval (M4)
-- (c) the CLI + notifications against `docs/openapi.json` and the running dev API (M6)
+- Phase 1:
+  - (a) persistence (M2) alongside (b) the LLM gateway, prompts and eval (part of M3)
+  - then (c) the API alongside (d) the CLI against `docs/openapi.json` (M4)
+- Phase 2: (e) OLX search (M5) alongside (f) notifications (M7). OLX chat (M6) runs on its own because it needs your manual login.
+- With only 3–5 h a week, use at most 2 parallel worktrees, because reviewing their output is the bottleneck.
 
 Each worktree is merged after its tests pass. Shared contracts (`domain/ports.py`, `docs/openapi.json`) change only on `main`.
 
@@ -604,6 +754,10 @@ Each worktree is merged after its tests pass. Shared contracts (`domain/ports.py
 - **Pipeline end-to-end, deterministic:** run the `fake` marketplace with `FakeLlmGateway` and a fake clock. Create a hunt and run several ticks, then assert discovered → assessed → question sent → simulated reply → complete → shortlisted, with the right events and notifier calls.
 - **LLM quality:** `dealhound-admin llm-eval` on the 20 OLX fixtures reports schema-valid % (target ≥ 95%) and missing-attribute accuracy for each model.
 - **API:** pytest with FastAPI `TestClient`: auth required, DTO shapes, 409 on a stale version, Query Object filters.
+- **Catch-up (pipeline test with a fake clock):**
+  - Advance the clock by 3 days without ticks, then tick once. Each active hunt runs exactly once, the deeper search limit is used, replies received "while off" are ingested, overdue AWAITING_REPLY offers become STALE, and exactly one summary notification is sent.
+  - Then tick at 23:00: no messages are sent, and the questions stay queued.
+- **Manual reboot test:** with a hunt active, shut the PC down, wait past the hunt's interval, and turn it on. Without typing anything, the containers come up, the catch-up run happens and `dealhound status` shows the new `last_run_at`.
 - **Manual end-to-end:**
   1. Bring up `docker compose up` on the PC.
   2. From the laptop over Tailscale, run `dealhound hunt new` to create a "plecak" hunt on the `fake` marketplace (dev config). Check the criteria with `dealhound hunt show`, adjust them with `dealhound hunt edit`, then `dealhound hunt activate`.
@@ -623,4 +777,143 @@ Each worktree is merged after its tests pass. Shared contracts (`domain/ports.py
 - **12 GB VRAM:** one ~11B model at Q4–Q5 with a 16K context fits; don't load two models at once (`OLLAMA_MAX_LOADED_MODELS=1`).
 - **The internal OLX chat API is undocumented.** It can change, and OLX looks to be migrating its login to Auth0, which may break token refresh. Mitigations: the `OlxPlaywrightChannel` fallback and the `NEEDS_LOGIN` flow.
 - **Allegro Lokalnie is technically possible** but excluded by decision. Search works, but with a captcha after about 12–14 requests in 2.5 minutes. Chat needs an allegro.pl login behind DataDome; a draft-and-tap-send approach would be the realistic version. See `.plan/research/search-olx-lokalnie.md`.
+- **Time budget:** with 3–5 h a week, the critical path is Phase 1. If time runs short, Phase 2 can be cut back to OLX search only (no chat) and the course deliverables are still met on the `fake` marketplace.
 - **Future app:** Kotlin/Compose is new to the owner. When the app is added, keep it as thin as the CLI, with no business logic; the backend holds all of it.
+
+
+---
+
+## 18. Course deliverables
+
+### 18.1 UML diagrams (PlantUML)
+- **Where and how:** sources live in `docs/uml/*.puml` and are rendered **locally** to SVG with `docker run --rm -v "$PWD/docs/uml:/data" plantuml/plantuml -tsvg "/data/*.puml"`, so no diagram source is sent to an external server.
+- **PlantUML, not Mermaid:** it supports proper UML component and deployment diagrams.
+- **Each diagram is created in the milestone noted in §15:**
+
+| File | Diagram | Shows |
+|---|---|---|
+| `deployment.puml` | Deployment | Ubuntu PC (Docker: api, worker, postgres, ollama), laptop (CLI), phone (ntfy), Tailscale, olx.pl, ntfy.sh |
+| `components.puml` | Component | Layers (api, application, domain, infrastructure, worker, CLI), ports (Separated Interface) and their implementations |
+| `domain-classes.puml` | Class | Hunt, Offer, Conversation, Message, HuntEvent subclasses, value objects, Money, special cases |
+| `persistence-classes.puml` | Class | Repository ports and implementations, UnitOfWork, mappers, OfferQuery, Layer Supertypes |
+| `marketplace-plugins.puml` | Class | MarketplacePlugin, Registry, OLX and fake implementations, channels, gateways |
+| `offer-state.puml` | State machine | Offer lifecycle (§6) |
+| `seq-hunt-run.puml` | Sequence | One run: tick → lease → search → assess → ask → ingest → rank → notify |
+| `seq-optimistic-lock.puml` | Sequence | CLI edit vs worker update, ending in a 409 and a reload |
+
+### 18.2 Report (`docs/report.md`, exported to PDF with pandoc if needed)
+1. **Problem and goals:** what DealHound does and why. Use §1.
+2. **Requirements:** functional (§3) and non-functional (free LLM, runs only while the PC is on, single user).
+3. **Feasibility study:** a summary of `.plan/research/` with what's possible on OLX, what's not, and why Allegro is excluded.
+4. **Architecture overview:** deployment and component diagrams, the layers, and the dependency rule.
+5. **Domain model:** class and state diagrams, aggregates, value objects, special cases.
+6. **Patterns:** one subsection per pattern in §13, each covering:
+   - the problem it solves here
+   - where it lives (file and class)
+   - a short code excerpt
+   - a diagram reference
+   - the alternative considered and why it was rejected, e.g. Active Record vs Data Mapper
+7. **Persistence and concurrency:** the schema, optimistic vs pessimistic offline locks, and the 409 sequence diagram.
+8. **External integrations:** the OLX gateways, the LLM gateway, structured outputs and guardrails.
+9. **Testing:** the test pyramid, Service Stubs and the catch-up test with a fake clock.
+10. **Results:** numbers from `llm_calls` (latency, % valid) and a sample hunt outcome.
+11. **Limitations and future work:** the undocumented OLX API, the Android app, negotiation.
+
+### 18.3 Demo script (about 8 minutes, `fake` marketplace, so it's reliable)
+1. **Architecture slide:** deployment and component diagrams.
+2. **Create a hunt:** `dealhound hunt new` with a backpack spec, then show the LLM-derived criteria and edit one value. This demonstrates Database Session State (the DRAFT hunt).
+3. **Run it live:** `dealhound hunt activate` and `dealhound events --follow`, showing offers being discovered, assessed and rejected, questions sent, and simulated replies coming in.
+4. **Optimistic lock:** `dealhound hunt edit` with a stale version gives a 409 and a reload.
+5. **Notification:** a shortlist notification arrives on the phone; tap Accept and the hunt completes.
+6. **Code tour:** `domain/model/offer.py` (Domain Model, state machine), `infrastructure/persistence/mappers.py` (Data Mapper), `uow.py`, `marketplaces/registry.py` (Plugin and Registry).
+7. **Optional:** a short pre-recorded clip of a real OLX hunt.
+
+---
+
+## 19. Configuration reference (`.env`)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DEALHOUND_ENV` | `dev` | `dev` or `prod`. `prod` refuses to load the `fake` marketplace. |
+| `DEALHOUND_TOKEN` | — | Bearer token for the API. Generate with `openssl rand -hex 32`. |
+| `DATABASE_URL` | `postgresql+psycopg://dealhound:…@postgres/dealhound` | |
+| `PUBLIC_API_URL` | — | Tailnet URL of the API, used in notification action buttons |
+| `DEALHOUND_MARKETPLACES` | `fake` (dev), `olx` (prod) | Enabled plugins |
+| `LLM_BASE_URL` | `http://ollama:11434/v1` | Any OpenAI-compatible endpoint |
+| `LLM_MODEL` | `hf.co/speakleash/Bielik-11B-v3.2-Instruct-GGUF:Q4_K_M` | |
+| `LLM_API_KEY` | `ollama` | Ignored by Ollama, required by remote APIs |
+| `LLM_TIMEOUT_S` | `120` | |
+| `SUMMARY_LANGUAGE` | `en` | Language of assessment summaries (`en` or `pl`). Seller messages are always Polish. |
+| `NTFY_URL` / `NTFY_TOPIC` | `https://ntfy.sh` / — | The topic must be long and random |
+| `TZ` | `Europe/Warsaw` | Used for the send window |
+| `SEND_WINDOW` | `08:00-21:00` | |
+| `MAX_NEW_CONVERSATIONS_PER_DAY` | `15` | Per account |
+| `MAX_QUESTION_ROUNDS` | `2` | |
+| `REPLY_TIMEOUT_HOURS` | `72` | |
+| `DEFAULT_HUNT_INTERVAL_MIN` | `30` | |
+| `SHORTLIST_TOP_K` / `SHORTLIST_MIN_SCORE` | `3` / `70` | |
+| `OLX_REQUEST_DELAY_S` | `3` | |
+| `OLX_MAX_PAGES` / `OLX_MAX_PAGES_CATCHUP` | `3` / `10` | |
+| `OLX_USER_AGENT` | `DealHound/0.1 (personal project)` | |
+| `SECRETS_DIR` | `/data/secrets` | Docker volume with the OLX refresh token (mode 600) |
+| `RETENTION_DAYS` | `60` | Housekeeping deletes old rejected/gone offers and seller data after this |
+| `LOG_LEVEL` | `INFO` | |
+
+---
+
+## 20. Observability
+- **Logs:** `structlog` JSON lines to stdout, read with `docker compose logs -f worker`.
+  - Every log line carries `hunt_id`, `offer_id` and `run_id` where relevant.
+  - Seller personal data is never logged, only ids.
+- **`llm_calls` table:** one row per LLM call (§10). `dealhound-admin llm-stats` prints success rate and latency per task, which also feeds the report.
+- **Health:** `GET /system/status` reports the worker heartbeat (last tick), the time of the last catch-up run, whether the LLM is reachable, OLX account status and kill-switch state. `dealhound status` shows it.
+
+---
+
+## 21. Example walkthrough: the backpack hunt
+1. **Create the hunt.** On my laptop I run `dealhound hunt new`.
+   - Spec: *"Plecak wspinaczkowy 40–50 L, lekki, z mocowaniem na czekan, do 400 zł, Kraków + 30 km"* (climbing backpack, 40–50 L, light, with an ice-axe attachment, up to 400 PLN, Kraków + 30 km).
+   - The API creates a DRAFT, and the LLM returns criteria:
+     - queries `["plecak wspinaczkowy", "plecak 45l", "plecak alpinistyczny"]`
+     - required: capacity, weight, ice-axe loops, condition (damage)
+     - deal-breakers: broken frame, missing hip belt
+   - I edit the weight to "< 1.5 kg" and activate the hunt.
+2. **First run, a minute later.** OLX search with `city_id=8959&distance=30&filter_float_price:to=400` finds 37 listings.
+   - The pre-filter drops 5: exchange-only or over budget.
+   - The LLM assesses 32: 20 are no match (city backpacks), 4 are complete, and 8 are missing weight and/or ice-axe loops.
+3. **Questions.** The 8 offers get one Polish message each, spread over the send window:
+   > "Dzień dobry, czy plecak ma pętle na czekan? Ile mniej więcej waży? Pozdrawiam"
+   >
+   > (Hello, does the backpack have ice-axe loops? Roughly how much does it weigh? Regards)
+4. **I switch the PC off for the night.** In the morning it boots, and the catch-up run finds 3 new listings and 5 seller replies.
+   - Answers are extracted, and the offers are re-assessed.
+   - 2 sellers never answer and become STALE after 72 h.
+5. **Ranking.** A Deuter Guide 44+ at 320 PLN scores 88 and is shortlisted. My phone shows "🎯 Deuter Guide 44+ — 320 zł — score 88 — has ice-axe loops, 1.4 kg" with **Accept** and **Dismiss** buttons.
+6. **I tap Accept.** The offer becomes ACCEPTED and the hunt COMPLETED. I arrange pickup and payment on OLX myself.
+
+---
+
+## Appendix A. Setting up the Ubuntu PC (one time)
+
+Assumes Ubuntu 24.04 LTS desktop or server; check with `lsb_release -a`.
+
+1. **NVIDIA driver:** run `sudo ubuntu-drivers install`, reboot, and check with `nvidia-smi`. Note the GPU model and VRAM; the quantisation choice (Q4 vs Q5) depends on it. ([Ubuntu docs](https://documentation.ubuntu.com/server/how-to/graphics/install-nvidia-drivers/))
+2. **Docker Engine** from Docker's apt repository, not the snap ([docs](https://docs.docker.com/engine/install/ubuntu/)).
+   - Run `sudo usermod -aG docker $USER`, then `sudo systemctl enable docker containerd` so Docker starts at boot (§4.1).
+3. **NVIDIA Container Toolkit** ([docs](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)).
+   - Install `nvidia-container-toolkit`, run `sudo nvidia-ctk runtime configure --runtime=docker`, then `sudo systemctl restart docker`.
+   - Test: `docker run --rm --gpus all ubuntu nvidia-smi`.
+4. **Tailscale** ([docs](https://tailscale.com/kb/1031/install-linux)).
+   - `curl -fsSL https://tailscale.com/install.sh | sh`, then `sudo tailscale up`. The systemd service starts at boot.
+   - Join the laptop and phone to the same tailnet.
+   - Publish the API inside the tailnet only: `sudo tailscale serve --bg 8000` gives `https://<pc-name>.<tailnet>.ts.net`, with no router ports and no public exposure.
+5. **Clone the repo** to e.g. `/opt/dealhound`, run `cp .env.example .env`, and fill it in (§19).
+   - Generate `DEALHOUND_TOKEN` with `openssl rand -hex 32`.
+   - Set `NTFY_TOPIC` to a long random string.
+6. **Start the stack:** `docker compose up -d`.
+   - In Compose, the `ollama` service reserves the GPU (`deploy.resources.reservations.devices: [{driver: nvidia, count: all, capabilities: [gpu]}]`). Its env is `OLLAMA_CONTEXT_LENGTH=16384`, `OLLAMA_KEEP_ALIVE=-1` and `OLLAMA_MAX_LOADED_MODELS=1`, and its models live in a named volume.
+   - Pull the model once: `docker compose exec ollama ollama pull hf.co/speakleash/Bielik-11B-v3.2-Instruct-GGUF:Q4_K_M`. Use Q5_K_M if the GPU has headroom.
+   - Run migrations: `docker compose exec api dealhound-admin db upgrade`.
+7. **From the laptop:** run `dealhound config set-server https://<pc>.<tailnet>.ts.net --token …`, then `dealhound account login olx --account main-buyer`, then `dealhound status`.
+8. **Reboot test (§16):** `sudo reboot`. Everything should come back by itself and catch up.
+9. **Housekeeping:** the worker runs a daily `pg_dump` into a `backups/` volume (keeping 7) and deletes rejected/gone offers and seller data older than 60 days (GDPR minimisation, see `.plan/research/infra-and-ops.md`).
